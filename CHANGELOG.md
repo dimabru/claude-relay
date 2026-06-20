@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/); this project uses [SemVer](https://semver.org/).
 
+## [1.0.1] — 2026-06-20
+### Security
+- **Fix argument-injection via the `prompt` / `system` fields.** The prompt was passed as a
+  positional CLI argument, so a value like `--continue` (hijack the prior conversation — breaks
+  single-turn isolation) or `--dangerously-skip-permissions` (re-enable all tools) could be parsed
+  by Claude Code as a *flag*. Prompts now go after a `--` end-of-options separator and the system
+  prompt is bound with `--system-prompt=<value>`, so caller input can never be read as a flag.
+  Added regression tests.
+
 ## [1.0.0] — 2026-06-20
 First public release.
 

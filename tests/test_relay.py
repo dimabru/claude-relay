@@ -59,6 +59,29 @@ def test_run_claude_uses_safe_flags(monkeypatch):
     for tool in ("Bash", "Write", "Read", "WebFetch", "NotebookRead"):
         assert tool in args, f"{tool} must be denied"
     assert "--dangerously-skip-permissions" not in args
+    assert args[-2:] == ["--", "hi"]          # prompt is a positional after end-of-options
+    assert "--system-prompt=sys" in args      # system value bound with '='
+
+
+def test_prompt_with_leading_dashes_is_text_not_a_flag(monkeypatch):
+    """A prompt that looks like a CLI flag must reach Claude as text, never be parsed."""
+    seen = {}
+
+    class _Res:
+        returncode = 0
+        stdout = "x"
+        stderr = ""
+
+    def fake_run(args, **kw):
+        seen["args"] = args
+        return _Res()
+
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    server.run_claude("", "--dangerously-skip-permissions", "opus", "text")
+    args = seen["args"]
+    i = args.index("--")
+    assert args[i + 1:] == ["--dangerously-skip-permissions"]   # only the prompt follows '--'
+    assert "--dangerously-skip-permissions" not in args[:i]     # never seen as a flag
 
 
 @pytest.fixture

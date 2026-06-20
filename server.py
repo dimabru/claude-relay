@@ -40,7 +40,7 @@ def _int(name, default):
         return default
 
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 PORT = _int("PORT", 8799)
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", os.path.join(HOME, ".local/bin/claude"))
 KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(RELAY_DIR, "keys.json"))
@@ -145,7 +145,7 @@ def rate_check(label, daily_limit):
 def run_claude(system, prompt, model, output_format):
     """Run headless Claude with all tools denied. Returns (payload, err)."""
     args = [
-        CLAUDE_BIN, "-p", prompt,
+        CLAUDE_BIN, "-p",
         "--model", model,
         "--output-format", output_format,
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -154,7 +154,11 @@ def run_claude(system, prompt, model, output_format):
         "--setting-sources", "user",
     ]
     if system:
-        args += ["--system-prompt", system]
+        # '=' form binds the value, so a system prompt starting with '-' stays safe.
+        args.append(f"--system-prompt={system}")
+    # End-of-options separator: a prompt starting with '-' (e.g. "--continue" or
+    # "--dangerously-skip-permissions") is treated as TEXT, never parsed as a flag.
+    args += ["--", prompt]
     res = subprocess.run(
         args, capture_output=True, text=True,
         timeout=min(REQ_TIMEOUT, REQ_TIMEOUT_CAP), cwd=SANDBOX_DIR,
