@@ -1,53 +1,77 @@
+<div align="center">
+
 # claude-relay
 
-A small, secured HTTP API that runs **Claude Code headless** on a machine where you're
-logged in to your Claude subscription — so any of your apps can use Claude as an LLM over
-the network, **with no Anthropic API billing**, and **without being able to abuse your
-account or the host**.
+**Turn the Claude Code you already run into a tiny, secured HTTP API for your own apps.**
 
-Stdlib Python, no dependencies. Installs as a `systemd --user` service (no root).
+Self-hosted. One file of stdlib Python. Per-app keys, rate limits, and every tool locked off
+so a prompt can never touch your machine.
 
-## Why it's safe
+[![CI](https://github.com/dimabru/claude-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/dimabru/claude-relay/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Dependencies](https://img.shields.io/badge/dependencies-none-success)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-Three independent layers:
+</div>
 
-1. **The host can't be made to do anything.** Every call runs `claude -p` with **all tools
-   denied** (`--disallowed-tools Bash Edit Write Read …`), **MCP disabled**
-   (`--strict-mcp-config --mcp-config '{}'`), default permission mode, and a throwaway
-   working directory. It is **never** run with `--dangerously-skip-permissions`. A caller's
-   prompt can only get *text back* — it can't run bash, read your files, or hit the network.
-2. **Your account can't be drained.** A global concurrency cap, per-key requests/minute and
-   per-key daily limits, and a global daily cap. Over the limit → `429 Retry-After`.
-3. **Only your apps get in.** Per-client bearer keys, stored **sha256-hashed** in
-   `keys.json`, each labeled and individually revocable. The service binds **127.0.0.1
-   only**; the internet reaches it through a tunnel (ngrok). Every request is audit-logged
-   (label, model, status, duration — **never prompt content**).
+---
 
-No secrets live in this repo: `config.env`, `keys.json`, and your ngrok authtoken are all
-gitignored; your Claude login lives on the host (`~/.claude`), never here.
+You run **Claude Code** on a machine where you're logged in. `claude-relay` wraps `claude -p`
+behind a small HTTP endpoint so **any** of your apps, scripts, or cron jobs can call Claude over
+the network — instead of wiring the Anthropic SDK into each one.
 
-## Install (any Linux host with `claude` logged in)
-
-```sh
-git clone <this-repo> ~/claude-relay && cd ~/claude-relay
-./install.sh                      # creates config.env + keys.json, starts the user service
-./bin/genkey my-app               # mint a key — copy the printed secret
+```bash
+curl -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"system":"You are terse.","prompt":"Name 3 primary colors as a JSON array."}' \
+  https://your-relay.example/v1/complete
+# {"ok":true,"model":"opus","duration_ms":1900,"text":"[\"red\",\"green\",\"blue\"]"}
 ```
 
-Then expose it with a **permanent, free URL — no domain needed** (ngrok dev domain):
+- 🔒 **Can't be turned against your machine.** Every call runs with **all tools and MCP disabled** —
+  no bash, no file access, no network. Pure text in → text out. (There's a test that proves it.)
+- 🔑 **Per-app keys.** Each app gets its own key (sha256-hashed at rest), revocable in one command,
+  applied instantly. Plus rate limits and a concurrency cap so nothing runs away.
+- 🪶 **Tiny + boring.** One ~250-line Python file, **zero dependencies**, installs as a `systemd --user`
+  service with no root. Easy to read, audit, and trust.
 
-```sh
-# one-time: free ngrok account
-ngrok config add-authtoken <YOUR_TOKEN>
-# claim your dev domain in the ngrok dashboard, e.g. abc123.ngrok-free.dev
-# put it in config.env:  NGROK_DOMAIN=abc123.ngrok-free.dev
+> [!IMPORTANT]
+> **Know your plan's terms.** Claude consumer subscriptions and Claude Code are intended for
+> **individual, interactive** use. Pointing a production app — or other people's traffic — at a
+> personal subscription may violate Anthropic's terms and can get your account suspended. Use this
+> for **your own** projects, internal tools, and automation, and keep volume sane. For products that
+> serve customers or need guaranteed throughput, use the [Anthropic API](https://www.anthropic.com/api).
+> You are responsible for complying with the terms of whatever account you point it at.
+
+## Quickstart
+
+On a Linux host where `claude` is installed and **logged in**:
+
+```bash
+git clone https://github.com/dimabru/claude-relay ~/claude-relay
+cd ~/claude-relay
+./install.sh                # starts the service (systemd --user, no root)
+./bin/genkey my-app         # mint a key — copy the secret it prints
+```
+
+That's it — the relay is live on `127.0.0.1:8799`. No systemd? Just `./run.sh` to run it in the
+foreground.
+
+## Expose it (permanent URL, no domain to buy)
+
+The service binds to localhost; a tunnel is the only way in. Easiest free option — an
+**[ngrok](https://ngrok.com) dev domain** (one permanent `*.ngrok-free.dev`, no domain needed):
+
+```bash
+ngrok config add-authtoken <YOUR_TOKEN>        # free account
+# claim your free domain at https://dashboard.ngrok.com/domains, then put it in config.env:
+#   NGROK_DOMAIN=your-name.ngrok-free.dev
 cp systemd/claude-relay-ngrok.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now claude-relay-ngrok
 ```
 
-ngrok free tier: 20k requests/month, 1 GB/month, 3 endpoints — plenty for low-volume use.
-(Alternative, if you already run Tailscale: `tailscale funnel <PORT>` gives a permanent
-`https://<host>.<tailnet>.ts.net` URL with no extra account.)
+Already on Tailscale? `tailscale funnel 8799` gives a permanent `https://<host>.<tailnet>.ts.net`
+with no extra account.
 
 ## API
 
@@ -55,46 +79,76 @@ ngrok free tier: 20k requests/month, 1 GB/month, 3 endpoints — plenty for low-
 
 | field | required | notes |
 |---|---|---|
-| `prompt` | yes | the user prompt |
-| `system` | no | system prompt |
-| `model` | no | `opus` (default, best), `sonnet`, or `haiku` |
-| `output_format` | no | `text` (default) → `{text}`; `json` → `{result, usage}` |
+| `prompt` | ✅ | the user prompt |
+| `system` | | system prompt |
+| `model` | | `opus` (default), `sonnet`, or `haiku` |
+| `output_format` | | `text` (default) → `{text}`; `json` → `{result, usage}` |
 
-`GET /v1/models` (auth) lists the allowlist. `GET /health` (no auth) for liveness.
-Errors: `401` unauthorized, `400` bad request, `413` too large, `429` rate limited
-(+`Retry-After`), `502/504` upstream error/timeout.
-
-```sh
-curl -s https://abc123.ngrok-free.dev/v1/complete \
-  -H "Authorization: Bearer relay_…" -H "Content-Type: application/json" \
-  -d '{"system":"You are terse.","prompt":"Name 3 primary colors as a JSON array."}'
-```
+Also `GET /v1/models` (auth) and `GET /health` (no auth). Errors: `401` unauthorized, `400` bad
+request, `413` too large, `429` rate limited (+`Retry-After`), `502/504` upstream error/timeout.
 
 ## Use it from an app
 
-TypeScript (`clients/ts/claudeRelay.ts`) and Python (`clients/python/claude_relay.py`)
-clients read `CLAUDE_RELAY_URL` + `CLAUDE_RELAY_KEY` from env. **Server-side only** — never
-ship the key to a browser.
+Drop-in [TypeScript](clients/ts/claudeRelay.ts) and [Python](clients/python/claude_relay.py)
+clients read `CLAUDE_RELAY_URL` + `CLAUDE_RELAY_KEY` from the environment. **Server-side only** —
+never ship the key to a browser.
 
 ```ts
-import { complete } from "@/lib/claudeRelay";
+import { complete } from "./claudeRelay";
 const colors = await complete({ system: "Output only JSON.", prompt: "3 primary colors", outputFormat: "json" });
 ```
 
+## Security model
+
+Three independent layers — see [SECURITY.md](SECURITY.md) for the full threat model.
+
+| Goal | How |
+|---|---|
+| **A prompt can't touch the host** | every `claude -p` runs `--disallowed-tools <all>` + `--strict-mcp-config --mcp-config '{}'`, default permission mode, throwaway cwd. **Never** `--dangerously-skip-permissions`. |
+| **Your account can't be drained** | global concurrency cap + per-key requests/minute & per-day + a global daily cap → `429 Retry-After`. |
+| **Only your apps get in** | per-client bearer keys, **sha256-hashed** in `keys.json`, labeled, revocable, hot-reloaded. Binds `127.0.0.1` only. Audit log records label/model/status/duration — **never prompt content**. |
+
+No secrets in the repo: `config.env`, `keys.json`, and your tunnel token are gitignored; your Claude
+login stays in `~/.claude`, never here.
+
 ## Manage keys
 
-```sh
-./bin/genkey <label> [daily_limit]   # mint (prints secret once)
-./bin/revoke <label>                 # revoke — takes effect immediately (hot-reloaded)
+```bash
+./bin/genkey <label> [daily_limit]   # mint (prints the secret once)
+./bin/revoke <label>                 # revoke — effective immediately (hot-reloaded)
 ```
 
-## Config (`config.env`)
+## Configure (`config.env`)
 
-`PORT`, `DEFAULT_MODEL`, `ALLOWED_MODELS`, `MAX_INPUT_BYTES`, `REQ_TIMEOUT`,
-`GLOBAL_CONCURRENCY`, `PER_KEY_RPM`, `PER_KEY_DAILY`, `GLOBAL_DAILY`, `NGROK_DOMAIN`.
+`PORT`, `DEFAULT_MODEL`, `ALLOWED_MODELS`, `MAX_INPUT_BYTES`, `REQ_TIMEOUT`, `GLOBAL_CONCURRENCY`,
+`PER_KEY_RPM`, `PER_KEY_DAILY`, `GLOBAL_DAILY`, `NGROK_DOMAIN`.
 
-## Note on usage limits
+## Who it's for
 
-Calls run on **your** Claude subscription and share its usage limits with everything else
-that account does. Keep the rate/daily caps conservative so a busy app can't eat your
-interactive headroom.
+✅ Your side projects, internal tools, scripts, cron jobs, and homelab automation — one place to
+call Claude from anything you own.
+
+🚫 **Not** a way to resell Claude, run a public service on a personal plan, or dodge the API for a
+product with real users. That risks your account and isn't what subscriptions are for.
+
+## FAQ
+
+**Does this need an Anthropic API key?** No — it shells out to your logged-in Claude Code. (See the
+terms note above.)
+
+**Can a caller make Claude run shell commands on my box?** No. Tools are denied at the CLI level and
+proven blocked by a test; the service also binds to localhost only.
+
+**Why not just use the API?** If you can, use the API — it's the supported path for apps. This exists
+for personal use of a subscription you already pay for.
+
+**Windows / macOS?** The service is pure Python and runs anywhere via `./run.sh`; the `install.sh`
+helper targets Linux + `systemd --user`.
+
+## Contributing
+
+Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Be kind: [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+[MIT](LICENSE). Not affiliated with Anthropic. "Claude" is a trademark of Anthropic.

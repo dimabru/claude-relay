@@ -1,0 +1,25 @@
+name: Bug report
+description: Something isn't working
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what went wrong.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version
+      description: From `GET /health`
+      placeholder: "1.0.0"
+  - type: textarea
+    attributes:
+      label: Logs / response
+      description: Relevant relay.log lines or the HTTP response. Redact secrets and prompt content.
+  - type: checkboxes
+    attributes:
+      label: Confirmation
+      options:
+        - label: I removed all secrets (keys, tokens) and private prompt content from this report
+          required: true

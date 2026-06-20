@@ -5,3 +5,8 @@ keys.json
 sandbox/
 .ngrok*
 ngrok.yml
+
+# python / test artifacts
+__pycache__/
+*.pyc
+.pytest_cache/

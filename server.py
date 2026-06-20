@@ -40,6 +40,7 @@ def _int(name, default):
         return default
 
 
+VERSION = "1.0.0"
 PORT = _int("PORT", 8799)
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", os.path.join(HOME, ".local/bin/claude"))
 KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(RELAY_DIR, "keys.json"))
@@ -60,9 +61,9 @@ GLOBAL_DAILY = _int("GLOBAL_DAILY", 3000)
 # Built-in Claude Code tools we deny so the endpoint can never act on the host.
 # (Anything Claude might use to run code, read/write files, or hit the network.)
 DENY_TOOLS = [
-    "Bash", "Edit", "MultiEdit", "Write", "Read", "Glob", "Grep", "NotebookEdit",
-    "WebFetch", "WebSearch", "Task", "TodoWrite", "BashOutput", "KillShell",
-    "ExitPlanMode", "Agent",
+    "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write",
+    "Read", "NotebookEdit", "NotebookRead", "Glob", "Grep",
+    "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ExitPlanMode",
 ]
 
 _sema = threading.BoundedSemaphore(GLOBAL_CONCURRENCY)
@@ -202,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self._send(200, {"ok": True, "service": "claude-relay"})
+            return self._send(200, {"ok": True, "service": "claude-relay", "version": VERSION})
         if self.path == "/v1/models":
             if not auth(self.headers):
                 return self._send(401, {"error": "unauthorized"})
