@@ -1,0 +1,7 @@
+[
+  {
+    "label": "example-app",
+    "sha256": "RUN bin/genkey example-app TO GENERATE — this is the sha256 of the secret",
+    "daily_limit": 500
+  }
+]

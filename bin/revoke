@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Revoke all client keys with a given label (hot-reloaded by the server).
+Usage: bin/revoke <label>"""
+import json
+import os
+import sys
+
+RELAY_DIR = os.environ.get("RELAY_DIR", os.path.expanduser("~/claude-relay"))
+KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(RELAY_DIR, "keys.json"))
+
+if len(sys.argv) < 2:
+    sys.exit("usage: revoke <label>")
+label = sys.argv[1]
+
+rows = json.load(open(KEYS_FILE)) if os.path.exists(KEYS_FILE) else []
+kept = [r for r in rows if r.get("label") != label]
+removed = len(rows) - len(kept)
+
+old = os.umask(0o077)
+try:
+    json.dump(kept, open(KEYS_FILE, "w"), indent=2)
+finally:
+    os.umask(old)
+
+print(f"revoked {removed} key(s) with label={label}", file=sys.stderr)

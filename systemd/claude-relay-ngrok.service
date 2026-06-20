@@ -1,0 +1,14 @@
+[Unit]
+Description=ngrok tunnel for claude-relay (permanent dev domain)
+After=network-online.target claude-relay.service
+Wants=claude-relay.service
+
+[Service]
+EnvironmentFile=%h/claude-relay/config.env
+# Authtoken comes from `ngrok config add-authtoken` (~/.config/ngrok), not here.
+ExecStart=%h/.local/bin/ngrok http --url=${NGROK_DOMAIN} ${PORT} --log=stdout
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=claude-relay (secured headless Claude HTTP API)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/claude-relay
+EnvironmentFile=%h/claude-relay/config.env
+ExecStart=/usr/bin/python3 %h/claude-relay/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
