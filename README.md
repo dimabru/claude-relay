@@ -84,6 +84,19 @@ with no extra account.
 | `model` | | `opus` (default), `sonnet`, or `haiku` |
 | `output_format` | | `text` (default) → `{text}`; `json` → `{result, usage}` |
 
+`POST /v1/fetch` — `Authorization: Bearer <key>` — proxy a page fetch through the relay host's
+IP (for apps on datacenter IPs that shops/search engines bot-wall). SSRF-guarded (private/loopback
+targets rejected on every redirect hop), size-capped, and rate-limited in its own bucket so page
+fetches never spend the LLM budget.
+
+| field | required | notes |
+|---|---|---|
+| `url` | ✅ | http/https, must resolve to a public address |
+| `max_bytes` | | HTML size cap in the response (default 500 KB, max 2 MB) |
+| `strip` | | default `true`: drop scripts/styles/svg/comments, keep JSON-LD |
+
+→ `{ok, status, final_url, truncated, html}`.
+
 Also `GET /v1/models` (auth) and `GET /health` (no auth). Errors: `401` unauthorized, `400` bad
 request, `413` too large, `429` rate limited (+`Retry-After`), `502/504` upstream error/timeout.
 

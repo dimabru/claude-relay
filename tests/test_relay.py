@@ -123,3 +123,43 @@ def test_health_no_auth(live):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
         body = json.load(r)
     assert body["ok"] is True and body["version"] == server.VERSION
+
+
+def test_fetch_url_guard_blocks_non_public_targets():
+    for bad in [
+        "http://127.0.0.1/x", "http://localhost/x", "http://10.0.0.5/x",
+        "http://192.168.1.1/x", "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/x", "file:///etc/passwd", "ftp://example.com/x", "not a url",
+    ]:
+        assert server.check_fetch_url(bad) is not None, bad
+
+
+def test_fetch_redirect_guard_blocks_private_hop():
+    h = server._GuardedRedirects()
+    req = urllib.request.Request("https://example.com/")
+    ok = h.redirect_request(req, None, 302, "Found", {}, "https://example.org/next")
+    assert ok is not None and ok.full_url == "https://example.org/next"
+    with pytest.raises(urllib.error.URLError):
+        h.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8799/health")
+
+
+def test_fetch_rate_bucket_is_separate_from_llm_bucket(monkeypatch):
+    monkeypatch.setattr(server, "PER_KEY_RPM", 1)
+    server._rpm.clear()
+    server._day.update({"date": "", "per": defaultdict(int), "total": 0})
+    assert server.rate_check("k2", None)[0] is True
+    assert server.rate_check("k2", None)[0] is False  # LLM bucket exhausted
+    # fetch bucket unaffected by the LLM bucket's rpm
+    ok, _, _ = server.rate_check("k2", None, rpm=5, key_daily=10,
+                                 global_daily=10, bucket="fetch\x00")
+    assert ok is True
+
+
+def test_strip_html_keeps_ld_json_drops_scripts():
+    html = ('<script>var x=1;</script>'
+            '<script type="application/ld+json">{"@type":"Product"}</script>'
+            '<style>.a{}</style><p>hello   world</p>')
+    out = server.strip_html(html)
+    assert '"@type":"Product"' in out
+    assert "var x=1" not in out and ".a{}" not in out
+    assert "hello world" in out

@@ -12,18 +12,31 @@ abuse the account or the host:
   - per-key + global rate limits and a concurrency cap protect the subscription.
 
   POST /v1/complete   Bearer <key>   {prompt, system?, model?, output_format?}
+  POST /v1/fetch      Bearer <key>   {url, max_bytes?, strip?}
   GET  /v1/models     Bearer <key>
   GET  /health        (no auth)
 
+/v1/fetch proxies an outbound page fetch through this host's (residential) IP —
+for client apps hosted on datacenter IPs that retail/search sites bot-wall. It is
+SSRF-guarded (private/loopback targets rejected on every redirect hop), size-capped,
+and rate-limited in a separate, more generous bucket than the LLM endpoint.
+
 Binds 127.0.0.1 only; a tunnel (ngrok) provides the public URL. Stdlib only.
 """
+import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import re
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,7 +53,7 @@ def _int(name, default):
         return default
 
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 PORT = _int("PORT", 8799)
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", os.path.join(HOME, ".local/bin/claude"))
 KEYS_FILE = os.environ.get("KEYS_FILE", os.path.join(RELAY_DIR, "keys.json"))
@@ -57,6 +70,21 @@ GLOBAL_CONCURRENCY = _int("GLOBAL_CONCURRENCY", 3)
 PER_KEY_RPM = _int("PER_KEY_RPM", 30)
 PER_KEY_DAILY = _int("PER_KEY_DAILY", 1000)
 GLOBAL_DAILY = _int("GLOBAL_DAILY", 3000)
+# /v1/fetch has its own (larger) budget: one deal-check needs ~10 page fetches,
+# and a fetch costs nothing subscription-wise — only bandwidth.
+FETCH_CONCURRENCY = _int("FETCH_CONCURRENCY", 8)
+FETCH_PER_KEY_RPM = _int("FETCH_PER_KEY_RPM", 120)
+FETCH_PER_KEY_DAILY = _int("FETCH_PER_KEY_DAILY", 3000)
+FETCH_GLOBAL_DAILY = _int("FETCH_GLOBAL_DAILY", 10000)
+FETCH_TIMEOUT = _int("FETCH_TIMEOUT", 20)
+FETCH_READ_CAP = _int("FETCH_READ_CAP", 3_000_000)      # raw bytes read off the wire
+FETCH_DEFAULT_BYTES = _int("FETCH_DEFAULT_BYTES", 500_000)  # returned after strip
+FETCH_MAX_BYTES = _int("FETCH_MAX_BYTES", 2_000_000)
+FETCH_UA = os.environ.get(
+    "FETCH_UA",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+)
 
 # Built-in Claude Code tools we deny so the endpoint can never act on the host.
 # (Anything Claude might use to run code, read/write files, or hit the network.)
@@ -120,24 +148,31 @@ def _roll_day():
         _day["total"] = 0
 
 
-def rate_check(label, daily_limit):
-    """Return (ok, retry_after_seconds, reason)."""
+def rate_check(label, daily_limit, rpm=None, key_daily=None, global_daily=None,
+               bucket=""):
+    """Return (ok, retry_after_seconds, reason). `bucket` namespaces the counters
+    so /v1/fetch spends its own budget, never the LLM one."""
     now = time.time()
+    rpm = rpm if rpm is not None else PER_KEY_RPM
+    key_daily_default = key_daily if key_daily is not None else PER_KEY_DAILY
+    global_daily = global_daily if global_daily is not None else GLOBAL_DAILY
+    k = bucket + label
+    total_k = bucket + "\x00total"
     with _rl_lock:
         _roll_day()
-        dq = _rpm[label]
+        dq = _rpm[k]
         while dq and dq[0] <= now - 60:
             dq.popleft()
-        if len(dq) >= PER_KEY_RPM:
+        if len(dq) >= rpm:
             return False, max(1, int(60 - (now - dq[0]))), "rpm"
-        if _day["total"] >= GLOBAL_DAILY:
+        if _day["per"][total_k] >= global_daily:
             return False, 3600, "global_daily"
-        cap = daily_limit if daily_limit is not None else PER_KEY_DAILY
-        if _day["per"][label] >= cap:
+        cap = daily_limit if daily_limit is not None else key_daily_default
+        if _day["per"][k] >= cap:
             return False, 3600, "key_daily"
         dq.append(now)
-        _day["per"][label] += 1
-        _day["total"] += 1
+        _day["per"][k] += 1
+        _day["per"][total_k] += 1
         return True, 0, ""
 
 
@@ -173,6 +208,105 @@ def run_claude(system, prompt, model, output_format):
         except ValueError:
             return {"result": out}, None
     return {"text": out}, None
+
+
+# ---------------------------------------------------------------- proxy fetch
+_fetch_sema = threading.BoundedSemaphore(FETCH_CONCURRENCY)
+
+
+def _host_is_private(host):
+    """True if `host` (name or literal) resolves to any non-public address."""
+    host = host.strip("[]")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return True  # unresolvable -> refuse
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return True
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return True
+    return False
+
+
+def check_fetch_url(url):
+    """Return an error string, or None if the URL is safe to fetch."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "bad url"
+    if parsed.scheme not in ("http", "https"):
+        return "only http/https"
+    if not parsed.hostname:
+        return "bad url"
+    if _host_is_private(parsed.hostname):
+        return "target not allowed"
+    return None
+
+
+class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop so a public URL can't bounce us internal."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        err = check_fetch_url(newurl)
+        if err:
+            raise urllib.error.URLError(f"redirect blocked: {err}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_GuardedRedirects())
+
+# Drop page bulk that carries no signal for scraping clients; keep JSON-LD.
+_STRIP_RES = [
+    re.compile(r"<script(?![^>]*application/ld\+json)[^>]*>[\s\S]*?</script>", re.I),
+    re.compile(r"<style[^>]*>[\s\S]*?</style>", re.I),
+    re.compile(r"<svg[^>]*>[\s\S]*?</svg>", re.I),
+    re.compile(r"<!--[\s\S]*?-->"),
+]
+
+
+def strip_html(html):
+    for rx in _STRIP_RES:
+        html = rx.sub(" ", html)
+    return re.sub(r"[ \t\r\f\v]+", " ", html)
+
+
+def proxy_fetch(url, max_bytes, strip):
+    """Fetch `url` from this host. Returns (payload, http_error_code_or_None)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": FETCH_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Encoding": "gzip",
+    })
+    try:
+        with _opener.open(req, timeout=FETCH_TIMEOUT) as res:
+            raw = res.read(FETCH_READ_CAP)
+            status, final_url = res.status, res.url
+    except urllib.error.HTTPError as e:
+        raw = e.read(FETCH_READ_CAP) if e.fp else b""
+        status, final_url = e.code, e.url or url
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
+        return {"ok": False, "error": str(getattr(e, "reason", e))[:200]}, None
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    html = raw.decode("utf-8", errors="replace")
+    if strip:
+        html = strip_html(html)
+    truncated = len(html) > max_bytes
+    return {
+        "ok": 200 <= status < 300,
+        "status": status,
+        "final_url": final_url,
+        "truncated": truncated,
+        "html": html[:max_bytes],
+    }, None
 
 
 # ---------------------------------------------------------------------- server
@@ -215,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/v1/fetch":
+            return self._do_fetch()
         if self.path != "/v1/complete":
             return self._send(404, {"error": "not found"})
         key = auth(self.headers)
@@ -273,6 +409,60 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(502, {"error": err})
         audit(label, model, "200", dur, n, fmt)
         self._send(200, {"ok": True, "model": model, "duration_ms": dur, **payload})
+
+    def _do_fetch(self):
+        key = auth(self.headers)
+        if not key:
+            return self._send(401, {"error": "unauthorized"})
+        label = key["label"]
+
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = 0
+        if n > 10_000:
+            return self._send(413, {"error": "request too large"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "bad json"})
+
+        url = str(body.get("url", "")).strip()
+        err = check_fetch_url(url)
+        if err:
+            audit(label, "fetch", "400:" + err.replace(" ", "_"), 0, n, "html")
+            return self._send(400, {"error": err})
+        try:
+            max_bytes = min(int(body.get("max_bytes", FETCH_DEFAULT_BYTES)), FETCH_MAX_BYTES)
+        except (TypeError, ValueError):
+            max_bytes = FETCH_DEFAULT_BYTES
+        strip = bool(body.get("strip", True))
+
+        # daily_limit in keys.json only governs the LLM budget; fetch uses its own caps.
+        ok, retry, reason = rate_check(
+            label, None, rpm=FETCH_PER_KEY_RPM, key_daily=FETCH_PER_KEY_DAILY,
+            global_daily=FETCH_GLOBAL_DAILY, bucket="fetch\x00")
+        if not ok:
+            audit(label, "fetch", "429:" + reason, 0, n, "html")
+            return self._send(429, {"error": "rate limited", "reason": reason},
+                              {"Retry-After": str(retry)})
+
+        if not _fetch_sema.acquire(blocking=False):
+            audit(label, "fetch", "429:busy", 0, n, "html")
+            return self._send(429, {"error": "server busy, retry shortly"}, {"Retry-After": "2"})
+        t0 = time.time()
+        try:
+            payload, _ = proxy_fetch(url, max_bytes, strip)
+        except Exception as e:  # noqa: BLE001
+            audit(label, "fetch", "502", int((time.time() - t0) * 1000), n, "html")
+            return self._send(502, {"error": str(e)[:200]})
+        finally:
+            _fetch_sema.release()
+
+        dur = int((time.time() - t0) * 1000)
+        host = urllib.parse.urlsplit(url).hostname or "?"
+        audit(label, f"fetch:{host}", str(payload.get("status", "err")), dur, n, "html")
+        self._send(200, {"duration_ms": dur, **payload})
 
 
 def main():
