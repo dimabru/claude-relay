@@ -88,9 +88,15 @@ FETCH_UA = os.environ.get(
 
 # Built-in Claude Code tools we deny so the endpoint can never act on the host.
 # (Anything Claude might use to run code, read/write files, or hit the network.)
+#
+# EVERY NAME HERE MUST EXIST IN THE INSTALLED CLI. A deny rule naming a tool the
+# CLI doesn't know is a hard startup error ("matches no known tool"), so a tool
+# the CLI later removes takes the whole relay down with rc=1 on every request —
+# which is exactly what MultiEdit and NotebookRead did once the CLI dropped them.
+# Re-check this list after a CLI upgrade.
 DENY_TOOLS = [
-    "Bash", "BashOutput", "KillShell", "Edit", "MultiEdit", "Write",
-    "Read", "NotebookEdit", "NotebookRead", "Glob", "Grep",
+    "Bash", "BashOutput", "KillShell", "Edit", "Write",
+    "Read", "NotebookEdit", "Glob", "Grep",
     "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ExitPlanMode",
 ]
 
@@ -199,7 +205,13 @@ def run_claude(system, prompt, model, output_format):
         timeout=min(REQ_TIMEOUT, REQ_TIMEOUT_CAP), cwd=SANDBOX_DIR,
     )
     if res.returncode != 0:
-        return None, f"claude rc={res.returncode}: {res.stderr.strip()[:300]}"
+        # Read BOTH streams. Claude Code prints its most important failures to
+        # STDOUT, not stderr — "Failed to authenticate. API Error: 401 OAuth
+        # access token has expired" among them. Reading stderr alone produced
+        # the error body `{"error": "claude rc=1: "}`: a failure with no reason,
+        # for six days, while the fix was one line of the message we discarded.
+        detail = (res.stderr.strip() or res.stdout.strip() or "no output on either stream")
+        return None, f"claude rc={res.returncode}: {detail[:300]}"
     out = res.stdout
     if output_format == "json":
         try:
@@ -340,8 +352,24 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if self.path == "/health":
-            return self._send(200, {"ok": True, "service": "claude-relay", "version": VERSION})
+        if self.path.startswith("/health"):
+            base = {"ok": True, "service": "claude-relay", "version": VERSION}
+            # Plain /health is a liveness check: it says the process is up, and
+            # NOTHING about whether Claude actually answers. That distinction is
+            # not academic — this endpoint stayed green through a six-day outage
+            # in which every single completion failed on an expired OAuth token,
+            # because it never invokes claude.
+            #
+            # /health?deep=1 does invoke it, with the smallest possible prompt,
+            # so a watchdog can tell "the port is open" from "the service works".
+            # Opt-in, because each call spends a real invocation.
+            if "deep=1" not in (urllib.parse.urlparse(self.path).query or ""):
+                return self._send(200, base)
+            payload, err = run_claude(None, "Reply with exactly: OK", DEFAULT_MODEL, "text")
+            if err:
+                return self._send(503, {**base, "ok": False, "deep": False, "error": err})
+            text = (payload or {}).get("text", "") if isinstance(payload, dict) else str(payload or "")
+            return self._send(200, {**base, "deep": True, "reply": text.strip()[:40]})
         if self.path == "/v1/models":
             if not auth(self.headers):
                 return self._send(401, {"error": "unauthorized"})

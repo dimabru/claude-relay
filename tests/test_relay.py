@@ -56,8 +56,16 @@ def test_run_claude_uses_safe_flags(monkeypatch):
     args = seen["args"]
     assert err is None and payload == {"text": "hello"}
     assert "--disallowed-tools" in args and "--strict-mcp-config" in args and "--mcp-config" in args
-    for tool in ("Bash", "Write", "Read", "WebFetch", "NotebookRead"):
+    # The dangerous capabilities, all of which the installed CLI still has.
+    # NotebookRead and MultiEdit used to be asserted here and were REMOVED on
+    # purpose: the CLI dropped those tools, and naming a tool it does not know
+    # is a hard startup error that took the relay down entirely. A deny list may
+    # only contain names the CLI actually accepts, so this test asserts the
+    # capability set, never a frozen historical list.
+    for tool in ("Bash", "Write", "Read", "Edit", "WebFetch", "WebSearch", "Task"):
         assert tool in args, f"{tool} must be denied"
+    assert set(server.DENY_TOOLS) == set(args[args.index("--disallowed-tools") + 1 : args.index("--permission-mode")]), \
+        "every DENY_TOOLS entry must reach the CLI"
     assert "--dangerously-skip-permissions" not in args
     assert args[-2:] == ["--", "hi"]          # prompt is a positional after end-of-options
     assert "--system-prompt=sys" in args      # system value bound with '='
